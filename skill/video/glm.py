@@ -15,24 +15,21 @@ from typing import Any
 import httpx
 
 # ---- 视频结构化分析 Prompt（方案第 68 节，强制 JSON 输出） ----
-VIDEO_ANALYSIS_PROMPT = """你是竞品视频拆解专家。以下是同一个抖音竞品视频按时间顺序等间隔抽取的帧
+VIDEO_ANALYSIS_PROMPT = """你是竞品视频拆解专家。以下是同一个抖音视频按时间顺序等间隔抽取的帧
 （第 N 张帧对应时间约 = N × {interval:.1f} 秒，视频总时长 {duration:.1f} 秒）。
 
 视频标题：{title}
-作者：{author}
-互动数据：点赞 {likes} / 评论 {comments} / 分享 {shares} / 收藏 {favorites}
+互动：赞 {likes} / 评 {comments} / 分享 {shares}
 
-请严格输出以下 JSON（不要输出任何其他文字，不要 Markdown 代码块）：
+严格输出紧凑 JSON（不要其他文字、不要代码块、字段值从简）：
 {{
-  "hook": {{"start": 0, "end": 0, "type": "问题|冲突|结果展示|悬念|利益|反常识|身份|案例", "content": "前3-5秒实际出现了什么"}},
-  "content_structure": [{{"segment_type": "hook|problem|solution|demonstration|proof|cta", "start": 0, "end": 0, "summary": ""}}],
-  "scenes": [{{"start": 0, "end": 0, "scene": "office|home|studio|street|store|screen_recording|other", "change_summary": ""}}],
-  "people": [{{"person_id": "person_01", "role": "presenter|demo_user|other", "appearance": "", "actions": [""]}}],
-  "screen_text": [{{"timestamp": 0, "text": "画面中出现的屏幕文字/字幕/大字报", "significance": "该文字的作用，如产品卖点/数据证明/CTA"}}],
-  "visual_language": {{"shots": ["镜头语言描述"], "editing_pace": "快|中|慢", "text_overlay_style": ""}},
-  "cta": {{"start": 0, "end": 0, "type": "评论区|私信|主页|链接|其他", "content": ""}},
-  "selling_points": ["核心卖点 1", "核心卖点 2"],
-  "insights": ["这个视频内容策略的关键观察"]
+"hook": {{"type": "问题|冲突|结果展示|悬念|利益|反常识|身份|案例", "content": "前3秒内容"}},
+"structure": [{{"seg": "hook|problem|solution|demo|proof|cta", "s": 0, "e": 0, "note": ""}}],
+"screen_text": [{{"t": 0, "text": ""}}],
+"scenes": ["场景1", "场景2"],
+"people": {{"count": 1, "role": "presenter|demo_user|无人", "actions": [""]}},
+"cta": {{"type": "评论区|私信|主页|其他", "content": ""}},
+"selling_points": ["卖点1", "卖点2"]
 }}"""
 
 Comment = Any  # 避免循环导入，仅用于类型提示
@@ -65,25 +62,31 @@ class GLMClient:
         model: str,
         temperature: float = 0.3,
         max_tokens: int = 4096,
+        thinking: bool | None = None,
     ) -> str:
-        resp = await self._http.post(
-            "/chat/completions",
-            json={
-                "model": model,
-                "messages": messages,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-            },
-        )
+        """thinking=None 不发送该参数；False 关闭思维链（推理模型如 glm-4.5-flash
+        在 JSON 输出任务上必须关闭，否则 token 全耗在 reasoning_content 上）。"""
+        payload: dict = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if thinking is not None:
+            payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
+        resp = await self._http.post("/chat/completions", json=payload)
         resp.raise_for_status()
-        payload = resp.json()
-        return payload["choices"][0]["message"]["content"]
+        return resp.json()["choices"][0]["message"]["content"]
 
     async def chat_json(
-        self, messages: list[dict], model: str, temperature: float = 0.2
+        self, messages: list[dict], model: str, temperature: float = 0.2,
+        max_tokens: int = 4096, thinking: bool | None = None,
     ) -> Any:
         """chat 并解析 JSON，容忍 ```json 包裹。"""
-        content = await self.chat(messages, model=model, temperature=temperature)
+        content = await self.chat(
+            messages, model=model, temperature=temperature,
+            max_tokens=max_tokens, thinking=thinking,
+        )
         return parse_json_content(content)
 
 
@@ -116,20 +119,19 @@ async def analyze_video_frames(
     duration: float,
     detail: dict,
 ) -> dict:
-    """多帧 → 视频结构化分析（方案第 68 节 JSON schema）。"""
+    """多帧 → 视频结构化分析（紧凑 JSON schema，适配视觉模型 1024 token 输出上限）。"""
     prompt = VIDEO_ANALYSIS_PROMPT.format(
         interval=interval,
         duration=duration,
         title=detail.get("title", ""),
-        author=detail.get("author_name", ""),
         likes=detail.get("stats", {}).get("likes", 0),
         comments=detail.get("stats", {}).get("comments", 0),
         shares=detail.get("stats", {}).get("shares", 0),
-        favorites=detail.get("stats", {}).get("favorites", 0),
     )
     content: list[dict] = [frame_image_content(f) for f in frames]
     content.append({"type": "text", "text": prompt})
     result = await glm.chat_json(
-        [{"role": "user", "content": content}], model=model
+        [{"role": "user", "content": content}], model=model,
+        max_tokens=1024,  # glm-4v-flash 输出上限 1024
     )
     return result if isinstance(result, dict) else {"raw": result}

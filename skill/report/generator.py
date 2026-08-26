@@ -83,4 +83,5 @@ async def generate_report(
         model=model,
         temperature=0.4,
         max_tokens=8192,
+        thinking=False,  # 避免思维链耗尽 token 导致正文为空
     )

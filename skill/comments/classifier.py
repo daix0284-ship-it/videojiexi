@@ -98,6 +98,7 @@ async def classify_comments(
                 ),
             }],
             model=model,
+            thinking=False,  # 推理模型关思维链，否则 token 全耗在 reasoning 上
         )
         # 合并结果，容错：模型漏分类的条目补 other
         by_index = {item.get("i"): item for item in out if isinstance(item, dict)}
@@ -148,5 +149,6 @@ async def extract_insights(
             ),
         }],
         model=model,
+        thinking=False,
     )
     return result if isinstance(result, dict) else {"raw": result}

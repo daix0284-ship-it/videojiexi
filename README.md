@@ -41,7 +41,7 @@ docker run -d --name douyin_api -p 8080:80 evil0ctal/douyin_tiktok_download_api
 pip install -r requirements.txt
 
 # 3. 配置环境变量
-cp .env.example .env   # 填入 ZHIPU_API_KEY 等
+cp app.env.example app.env   # 填入 ZHIPU_API_KEY 等
 
 # 4. 运行测试
 pytest

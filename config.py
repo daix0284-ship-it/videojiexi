@@ -8,7 +8,18 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    # 1) 文件名用 app.env 而非 .env
+    # 2) 全部变量加 VCI_ 前缀
+    # 两道防线都是为了同一个问题：CLI shell 宿主会预加载 .env 并注入为
+    # 环境变量（且不随文件更新刷新），而 pydantic-settings 中 OS 环境变量
+    # 优先级高于 env_file —— 旧值会永久遮蔽新值。加前缀后注入变量无法
+    # 匹配字段，彻底免疫。
+    model_config = SettingsConfigDict(
+        env_file="app.env",
+        env_file_encoding="utf-8",
+        env_prefix="VCI_",
+        extra="ignore",
+    )
 
     # 数据源：自部署 Douyin_TikTok_Download_API
     douyin_api_base: str = "http://localhost:8080/api"
@@ -19,9 +30,9 @@ class Settings(BaseSettings):
     glm_vision_model: str = "glm-4.6v-flash"
     glm_text_model: str = "glm-4.6-flash"
 
-    # 抽帧
+    # 抽帧（MAX_FRAMES=5：glm-4v-flash 单请求图片上限）
     frame_interval: float = 2.0
-    max_frames: int = 16
+    max_frames: int = 5
     # FFmpeg 可执行文件目录（Windows 本地开发用；服务器上 PATH 有则留空）
     ffmpeg_bin: str = ""
 

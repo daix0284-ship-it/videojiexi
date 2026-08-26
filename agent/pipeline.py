@@ -81,11 +81,20 @@ class AnalysisPipeline:
                 _save_json(detail_path, detail)
             steps["download"] = "ok"
 
-            # 4. 抽帧
+            # 4. 抽帧（自适应间隔：让 max_frames 帧均匀铺满全片，
+            #    避免短视频配置下只覆盖开头几秒）
             frames_dir = job_dir / "frames"
+            duration = detail.get("duration") or 0.0
+            if duration > 0:
+                interval = max(
+                    self.settings.frame_interval,
+                    duration / self.settings.max_frames,
+                )
+            else:
+                interval = self.settings.frame_interval
             frames = await ffmpeg.extract_frames(
                 video_path, frames_dir,
-                interval=self.settings.frame_interval,
+                interval=interval,
                 max_frames=self.settings.max_frames,
             )
             steps["frames"] = f"ok({len(frames)})"
@@ -106,8 +115,7 @@ class AnalysisPipeline:
             if video_analysis is None or force_analysis:
                 video_analysis = await analyze_video_frames(
                     glm, self.settings.glm_vision_model,
-                    frames, self.settings.frame_interval,
-                    detail.get("duration") or 0.0, detail,
+                    frames, interval, detail.get("duration") or 0.0, detail,
                 )
                 _save_json(va_path, video_analysis)
             steps["video_analysis"] = "ok"
