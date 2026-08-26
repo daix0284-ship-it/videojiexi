@@ -212,15 +212,19 @@ class AnalysisPipeline:
             self._mark(steps, "ocr", f"ok({len(subtitles)})")
 
         # ---- AI 步骤（未配置任何 Key 则跳过） ----
-        if not (self.settings.lanfeng_api_key or self.settings.zhipu_api_key):
+        if not (
+            self.settings.lanfeng_api_key
+            or self.settings.zhipu_api_key
+            or self.settings.tencent_api_key
+        ):
             for k in ("video_analysis", "comment_analysis", "report"):
                 self._mark(steps, k, "skipped(无 LLM API Key)")
             logger.warning("[%s] 未配置 LLM API Key，跳过 AI 分析步骤", video_id)
             return {"video_id": video_id, "job_dir": str(job_dir), "steps": steps}
 
-        # 视觉/文本分通道：模型名留空表示该任务不走岚风（回落智谱）。
-        # 实测：ox-alpha 视觉推理强适合结构分析；批量评论分类 JSON 任务
-        # 因思维链残留易耗尽 max_tokens，交给 glm-4.5-flash 更稳。
+        # 视觉/文本分通道：模型名留空表示该任务不走此通道（回落下一通道）。
+        # 文本优先级：腾讯 hy3（中文强）→ 岚风 → 智谱；
+        # 视觉优先级：岚风 ox-alpha → 智谱（腾讯网关 hy3 无视觉能力）。
         s = self.settings
         if s.lanfeng_api_key and s.lanfeng_vision_model:
             vision_model, vision_client = s.lanfeng_vision_model, (
@@ -228,7 +232,10 @@ class AnalysisPipeline:
         else:
             vision_model, vision_client = s.glm_vision_model, (
                 s.zhipu_api_key, s.zhipu_base_url)
-        if s.lanfeng_api_key and s.lanfeng_text_model:
+        if s.tencent_api_key and s.tencent_text_model:
+            text_model, text_client = s.tencent_text_model, (
+                s.tencent_api_key, s.tencent_base_url)
+        elif s.lanfeng_api_key and s.lanfeng_text_model:
             text_model, text_client = s.lanfeng_text_model, (
                 s.lanfeng_api_key, s.lanfeng_base_url)
         else:

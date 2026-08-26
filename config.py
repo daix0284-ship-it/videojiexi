@@ -35,7 +35,15 @@ class Settings(BaseSettings):
     lanfeng_api_key: str = ""
     lanfeng_base_url: str = "https://lanfengai.cn/v1"
     lanfeng_vision_model: str = "ox-alpha"
-    lanfeng_text_model: str = "ox-alpha"
+    lanfeng_text_model: str = ""
+
+    # 腾讯 CloudBase hy3（可选；填 key 即启用，文本任务优先走此通道。
+    # 实测该网关 hy3 仅纯文本——视觉输入 400/无视觉模型，勿用于 vision）
+    tencent_api_key: str = ""
+    tencent_base_url: str = (
+        "https://csgo2chat-d7ge5534z30e53a79.api.tcloudbasegateway.com/v1/ai/cloudbase"
+    )
+    tencent_text_model: str = "hy3"
 
     # 抽帧（glm-4.6v-flash 无 5 张图限制，16 帧覆盖更细）
     frame_interval: float = 2.0
