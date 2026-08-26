@@ -1,0 +1,159 @@
+"""MVP-1 固定管线（方案第 74 节的 10 步开发顺序）。
+
+URL → 详情 → 评论(含回复) → 下载 → 抽帧 → GLM 视觉分析 → 评论分类
+→ 评论洞察 → 融合 → 报告
+
+设计要点：
+- 每步产物落盘 data/jobs/{video_id}/，文件存在即跳过 → 幂等、断点续跑（方案第 46 节）
+- 详情总是重新拉取：一次请求很轻，且互动数据本就随时间变化（方案第 39 节）
+- GLM 未配置 API Key 时跳过 AI 步骤，数据采集步骤照常完成（便于先验证数据链路）
+"""
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+
+from config import Settings, get_settings
+from skill.douyin.client import DouyinAPIClient
+from skill.douyin.comments import get_comment_threads
+from skill.douyin.video import VideoDetail, download_video, get_video_detail
+from skill.video import ffmpeg
+from skill.video.glm import GLMClient, analyze_video_frames
+
+logger = logging.getLogger("pipeline")
+
+# 每个任务的采集参数（MVP-1 固定值）
+MAX_COMMENTS = 200
+TOP_N_REPLIES = 20
+
+
+def _save_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _load_json(path: Path):
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return None
+
+
+class AnalysisPipeline:
+    def __init__(self, settings: Settings | None = None):
+        self.settings = settings or get_settings()
+
+    async def run(self, url: str, force_analysis: bool = False) -> dict:
+        steps: dict[str, str] = {}
+
+        async with DouyinAPIClient(self.settings.douyin_api_base) as douyin:
+            # 1. 视频详情（总是拉取，刷新互动数据）
+            d = await get_video_detail(douyin, url)
+            video_id = d.video_id
+            job_dir = self.settings.jobs_dir / video_id
+            detail_path = job_dir / "detail.json"
+            detail = _load_json(detail_path) or d.to_dict()
+            # 用最新数据覆盖指标字段
+            detail.update(d.to_dict())
+            _save_json(detail_path, detail)
+            steps["detail"] = "ok"
+            logger.info("[%s] 详情: %s", video_id, detail.get("title", "")[:40])
+
+            # 2. 评论（含回复线程，方案第 16 节）
+            comments_path = job_dir / "comments.json"
+            comments = _load_json(comments_path)
+            if comments is None:
+                threads = await get_comment_threads(
+                    douyin, video_id,
+                    max_comments=MAX_COMMENTS, top_n_replies=TOP_N_REPLIES,
+                )
+                comments = [c.to_dict() for c in threads]
+                _save_json(comments_path, comments)
+            steps["comments"] = f"ok({len(comments)})"
+
+            # 3. 下载视频 + ffprobe 补全时长
+            video_path = job_dir / "video.mp4"
+            if not video_path.exists():
+                await download_video(d, video_path)
+                logger.info("[%s] 下载完成", video_id)
+            if detail.get("duration") is None and video_path.exists():
+                detail["duration"] = await ffmpeg.get_duration(video_path)
+                _save_json(detail_path, detail)
+            steps["download"] = "ok"
+
+            # 4. 抽帧
+            frames_dir = job_dir / "frames"
+            frames = await ffmpeg.extract_frames(
+                video_path, frames_dir,
+                interval=self.settings.frame_interval,
+                max_frames=self.settings.max_frames,
+            )
+            steps["frames"] = f"ok({len(frames)})"
+
+        # ---- AI 步骤（未配置 Key 则跳过） ----
+        if not self.settings.zhipu_api_key:
+            for k in ("video_analysis", "comment_analysis", "report"):
+                steps[k] = "skipped(无 ZHIPU_API_KEY)"
+            logger.warning("[%s] 未配置 ZHIPU_API_KEY，跳过 AI 分析步骤", video_id)
+            return {"video_id": video_id, "job_dir": str(job_dir), "steps": steps}
+
+        async with GLMClient(
+            self.settings.zhipu_api_key, self.settings.zhipu_base_url
+        ) as glm:
+            # 5. 视频结构化分析
+            va_path = job_dir / "video_analysis.json"
+            video_analysis = _load_json(va_path)
+            if video_analysis is None or force_analysis:
+                video_analysis = await analyze_video_frames(
+                    glm, self.settings.glm_vision_model,
+                    frames, self.settings.frame_interval,
+                    detail.get("duration") or 0.0, detail,
+                )
+                _save_json(va_path, video_analysis)
+            steps["video_analysis"] = "ok"
+
+            # 6. 评论分类 + 洞察
+            ca_path = job_dir / "comment_analysis.json"
+            comment_analysis = _load_json(ca_path)
+            if comment_analysis is None or force_analysis:
+                from skill.comments.classifier import (
+                    aggregate, classify_comments, extract_insights,
+                )
+                classified = await classify_comments(
+                    glm, self.settings.glm_text_model,
+                    comments, detail.get("title", ""),
+                )
+                comment_analysis = {
+                    "aggregate": aggregate(classified),
+                    "insights": await extract_insights(
+                        glm, self.settings.glm_text_model,
+                        detail.get("title", ""), classified,
+                    ),
+                }
+                _save_json(ca_path, comment_analysis)
+            steps["comment_analysis"] = "ok"
+
+            # 7. 融合生成报告（方案第 33 节：视频×评论 → 商业洞察）
+            report_path = job_dir / "report.md"
+            if not report_path.exists() or force_analysis:
+                from skill.report.generator import generate_report
+                report = await generate_report(
+                    glm, self.settings.glm_text_model,
+                    detail, video_analysis, comment_analysis,
+                )
+                report_path.write_text(report, encoding="utf-8")
+            steps["report"] = "ok"
+
+        return {"video_id": video_id, "job_dir": str(job_dir), "steps": steps}
+
+
+if __name__ == "__main__":
+    # 本地手动跑单条: python -m agent.pipeline <抖音链接>
+    import asyncio
+    import sys
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if len(sys.argv) < 2:
+        sys.exit("用法: python -m agent.pipeline <抖音视频链接/分享口令>")
+    result = asyncio.run(AnalysisPipeline().run(sys.argv[1]))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
