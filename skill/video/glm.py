@@ -227,8 +227,52 @@ def parse_json_content(content: str) -> Any:
         # 尽力截取第一个 { 到最后一个 }
         start, end = text.find("{"), text.rfind("}")
         if start >= 0 and end > start:
-            return json.loads(text[start : end + 1])
+            snippet = text[start : end + 1]
+            try:
+                return json.loads(snippet)
+            except json.JSONDecodeError:
+                fixed = _try_fix_json(snippet)
+                if fixed is not None:
+                    return fixed
         raise
+
+
+def _try_fix_json(text: str) -> Any | None:
+    """常见 LLM JSON 瑕疵修复（可组合）：字符串内裸换行、键之间缺逗号。"""
+    import json as _json
+
+    # 修 1：字符串值内裸换行。逐字符扫描，仅在 "字符串内部" 时把 \n 换成 \\n
+    out = []
+    in_str = False
+    esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            if ch == "\n" and not esc:
+                out.append("\\n")
+                continue
+        elif ch == '"':
+            in_str = True
+        out.append(ch)
+    fixed_nl = "".join(out)
+
+    # 修 2：值后换行直接接下一个键（缺逗号）——此时已不在字符串内，
+    # 形如  "…值"\n"key"  或  ]\n"key"  → 补逗号
+    fixed = re.sub(r'(["\]\d])\s*\n(\s*")', r"\1,\n\2", fixed_nl)
+    # 修 3：对象内部 } \n { 缺逗号
+    fixed = re.sub(r"\}\s*\n(\s*\{)", r"},\n\1", fixed)
+
+    for cand in (text, fixed_nl, fixed):
+        try:
+            return _json.loads(cand)
+        except json.JSONDecodeError:
+            continue
+    return None
 
 
 def frame_image_content(frame_path: Path) -> dict:

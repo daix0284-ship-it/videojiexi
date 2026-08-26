@@ -41,8 +41,9 @@ class Settings(BaseSettings):
     frame_interval: float = 2.0
     max_frames: int = 16
 
-    # ASR（faster-whisper）与密集 OCR（RapidOCR）
-    asr_model: str = "small"
+    # ASR（funasr 默认 / whisper 备选）与密集 OCR（RapidOCR）
+    asr_engine: str = "funasr"
+    asr_model: str = "iic/SenseVoiceSmall"
     ocr_fps: float = 2.0
     # FFmpeg 可执行文件目录（Windows 本地开发用；服务器上 PATH 有则留空）
     ffmpeg_bin: str = ""
