@@ -16,14 +16,16 @@ from pathlib import Path
 import markdown
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from agent.pipeline import AnalysisPipeline
 from config import get_settings
 
-app = FastAPI(title="竞品视频情报分析", version="0.2.0")
+app = FastAPI(title="小书鸿专属视频分析网站", version="0.2.0")
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
+app.mount("/static", StaticFiles(directory=WEB_DIR / "static"), name="static")
 
 # 内存任务注册表（服务重启即失；任务产物在 data/jobs/ 持久化，可从 /jobs 恢复）
 _tasks: dict[str, dict] = {}
