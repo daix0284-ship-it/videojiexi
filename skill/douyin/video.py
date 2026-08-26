@@ -98,8 +98,12 @@ def normalize_hybrid_data(data: dict) -> VideoDetail:
 
 
 async def get_video_detail(client: DouyinAPIClient, url: str) -> VideoDetail:
-    """任意抖音链接（短链/口令/网页链接）→ 归一化详情。"""
-    data = await client.hybrid_video_data(url)
+    """任意抖音链接（短链/口令/网页链接）→ 归一化详情。
+
+    minimal=True：数据源做归一化（type/platform/video_id/video_data 结构）；
+    minimal=False 会直接返回原始 aweme_detail，字段位置完全不同。
+    """
+    data = await client.hybrid_video_data(url, minimal=True)
     detail = normalize_hybrid_data(data)
     if not detail.video_id:
         raise DouyinAPIError(f"无法从链接解析出作品 id: {url}")

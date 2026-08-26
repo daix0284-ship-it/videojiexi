@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     # 抽帧
     frame_interval: float = 2.0
     max_frames: int = 16
+    # FFmpeg 可执行文件目录（Windows 本地开发用；服务器上 PATH 有则留空）
+    ffmpeg_bin: str = ""
 
     # 存储
     data_dir: Path = Path("data")

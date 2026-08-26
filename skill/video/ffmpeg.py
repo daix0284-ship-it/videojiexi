@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
+from functools import lru_cache
 from pathlib import Path
+
+from config import get_settings
 
 # 输出帧最大宽度（控制 GLM token 消耗，竖屏 9:16 亦适用）
 _FRAME_WIDTH = 768
@@ -10,6 +14,22 @@ _FRAME_WIDTH = 768
 
 class FFmpegError(RuntimeError):
     pass
+
+
+@lru_cache
+def _exe(name: str) -> str:
+    """解析 ffmpeg/ffprobe 可执行文件：优先 FFMPEG_BIN 配置，其次 PATH。"""
+    cfg_bin = get_settings().ffmpeg_bin
+    if cfg_bin:
+        for cand in (Path(cfg_bin) / name, Path(cfg_bin) / f"{name}.exe"):
+            if cand.exists():
+                return str(cand)
+    found = shutil.which(name)
+    if found:
+        return found
+    raise FFmpegError(
+        f"找不到 {name}：请安装 FFmpeg，或在 .env 中配置 FFMPEG_BIN 指向其 bin 目录"
+    )
 
 
 async def _run(cmd: list[str]) -> str:
@@ -26,7 +46,7 @@ async def get_duration(video_path: Path) -> float:
     """ffprobe 读取视频时长（秒）。"""
     out = await _run(
         [
-            "ffprobe", "-v", "error",
+            _exe("ffprobe"), "-v", "error",
             "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1",
             str(video_path),
@@ -45,7 +65,7 @@ async def extract_frames(
     out_dir.mkdir(parents=True, exist_ok=True)
     await _run(
         [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            _exe("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
             "-i", str(video_path),
             "-vf", f"fps=1/{interval},scale={_FRAME_WIDTH}:-2",
             "-frames:v", str(max_frames),
