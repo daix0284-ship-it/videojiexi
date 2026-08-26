@@ -110,36 +110,34 @@ class AnalysisPipeline:
             )
             self._mark(steps, "frames", f"ok({len(frames)})")
 
-            # 4b. 密集帧 OCR 字幕轨（先跑：产出领域词表给 ASR 纠口音；
-            #     非语音屏幕文字；本地失败不阻塞管线）
-            subtitles_path = job_dir / "subtitles.json"
-            subtitles = _load_json(subtitles_path)
-            if subtitles is None:
+            # 4b. OCR 感知 + 字幕区域检测 + Text Tracking（先跑：
+            #     候选字幕供 ASR 词表纠口音；最终过滤在 ASR 之后做）
+            ocr_dets_path = job_dir / "ocr_detections.json"
+            ocr_dets = _load_json(ocr_dets_path)
+            candidates: list[dict] = []
+            if ocr_dets is None:
                 from skill.video.ocr import OCRError, extract_subtitle_track
                 try:
-                    subtitles = await extract_subtitle_track(video_path, job_dir)
-                    _save_json(subtitles_path, subtitles)
+                    candidates, ocr_dets = await extract_subtitle_track(video_path, job_dir)
+                    # detections 只存轻量字段（原始帧级检测较贵，缓存避免重跑）
+                    _save_json(ocr_dets_path, ocr_dets)
+                    _save_json(job_dir / "subtitle_candidates.json", candidates)
                 except OCRError as e:
                     logger.warning("[%s] 密集OCR失败，跳过: %s", video_id, e)
-                    subtitles = []
-                    _save_json(subtitles_path, subtitles)
-            self._mark(steps, "ocr", f"ok({len(subtitles)})")
+                    ocr_dets = []
+                    _save_json(ocr_dets_path, ocr_dets)
+            else:
+                from skill.video.ocr import _track_subtitles
+                candidates = _track_subtitles(ocr_dets, self.settings.ocr_fps)
 
-            # 4c. ASR 口播转写（完整字幕主通道；领域词表纠口音；失败不阻塞）
+            # 4c. ASR 口播转写（词表=候选字幕+评论；失败不阻塞）
             transcript_path = job_dir / "transcript.json"
             transcript = _load_json(transcript_path)
             if transcript is None:
                 from skill.video.asr import ASRError, transcribe
 
                 def _asr_context() -> tuple[str, str]:
-                    """标题+画面字幕+评论 → (initial_prompt, hotwords)。
-
-                    词表来源全部做 n-gram 切词后合并计数：
-                    - 评论高频词（评论里全是产品相关词，如"洗面奶"出现几十次）
-                    - 画面字幕轨 n-gram（OCR 结果往往是正确写法）
-                    过滤规则：中文占比 ≥0.6、长度 2-6（杀掉 MIJATAS 类 OCR 垃圾
-                    与超长短语），用于纠正口音同音错误（洗面奶→鞋面）。
-                    """
+                    """标题+候选字幕+评论 → (initial_prompt, hotwords)。"""
                     import re
                     from collections import Counter
 
@@ -152,7 +150,7 @@ class AnalysisPipeline:
 
                     for c in comments[:100]:
                         _add(c.get("text", ""))
-                    for s in subtitles:
+                    for s in candidates:
                         _add(s.get("text", ""))
 
                     def _cn_ratio(w: str) -> float:
@@ -181,6 +179,15 @@ class AnalysisPipeline:
                     transcript = []
                     _save_json(transcript_path, transcript)
             self._mark(steps, "asr", f"ok({len(transcript)})")
+
+            # 4d. ASR 对齐 → 最终字幕轨（纯英文环境装饰在此丢弃）
+            subtitles_path = job_dir / "subtitles.json"
+            subtitles = _load_json(subtitles_path)
+            if subtitles is None:
+                from skill.video.ocr import refine_with_transcript
+                subtitles = refine_with_transcript(candidates, transcript)
+                _save_json(subtitles_path, subtitles)
+            self._mark(steps, "ocr", f"ok({len(subtitles)})")
 
         # ---- AI 步骤（未配置任何 Key 则跳过） ----
         if not (self.settings.lanfeng_api_key or self.settings.zhipu_api_key):
