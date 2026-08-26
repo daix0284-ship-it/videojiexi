@@ -30,9 +30,9 @@ class Settings(BaseSettings):
     glm_vision_model: str = "glm-4.6v-flash"
     glm_text_model: str = "glm-4.6-flash"
 
-    # 抽帧（MAX_FRAMES=5：glm-4v-flash 单请求图片上限）
+    # 抽帧（glm-4.6v-flash 无 5 张图限制，16 帧覆盖更细）
     frame_interval: float = 2.0
-    max_frames: int = 5
+    max_frames: int = 16
     # FFmpeg 可执行文件目录（Windows 本地开发用；服务器上 PATH 有则留空）
     ffmpeg_bin: str = ""
 

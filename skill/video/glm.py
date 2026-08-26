@@ -1,11 +1,16 @@
 """Video Understanding Skill - GLM 客户端（视觉 + 文本）。
 
-智谱开放平台 Chat Completions 协议；视觉模型（GLM-4.6V-Flash）通过
-image_url(base64 data URI) 传帧，同一请求里带上抽帧间隔让模型估算时间戳，
+智谱开放平台 Chat Completions 协议；视觉模型（glm-4.6v-flash，免费但限流）
+通过 image_url(base64 data URI) 传帧，同一请求里带上抽帧间隔让模型估算时间戳，
 保证方案第 72 节的 Evidence 机制可回溯到 [mm:ss]。
+
+实测限制（2026-08）：
+- glm-4.6v-flash：免费模型，429 限流频繁（重试可过），max_tokens 可到 32K
+- glm-4.5-flash：推理模型，JSON 任务必须 thinking=disabled
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
@@ -14,6 +19,10 @@ from typing import Any
 
 import httpx
 
+# 429 限流重试：最多 6 次，指数退避（免费模型限流频繁）
+_MAX_RETRIES = 6
+_RETRY_BASE_DELAY = 10.0
+
 # ---- 视频结构化分析 Prompt（方案第 68 节，强制 JSON 输出） ----
 VIDEO_ANALYSIS_PROMPT = """你是竞品视频拆解专家。以下是同一个抖音视频按时间顺序等间隔抽取的帧
 （第 N 张帧对应时间约 = N × {interval:.1f} 秒，视频总时长 {duration:.1f} 秒）。
@@ -21,15 +30,17 @@ VIDEO_ANALYSIS_PROMPT = """你是竞品视频拆解专家。以下是同一个�
 视频标题：{title}
 互动：赞 {likes} / 评 {comments} / 分享 {shares}
 
-严格输出紧凑 JSON（不要其他文字、不要代码块、字段值从简）：
+严格输出紧凑 JSON（不要其他文字、不要代码块）：
 {{
-"hook": {{"type": "问题|冲突|结果展示|悬念|利益|反常识|身份|案例", "content": "前3秒内容"}},
-"structure": [{{"seg": "hook|problem|solution|demo|proof|cta", "s": 0, "e": 0, "note": ""}}],
-"screen_text": [{{"t": 0, "text": ""}}],
-"scenes": ["场景1", "场景2"],
-"people": {{"count": 1, "role": "presenter|demo_user|无人", "actions": [""]}},
-"cta": {{"type": "评论区|私信|主页|其他", "content": ""}},
-"selling_points": ["卖点1", "卖点2"]
+"hook": {{"type": "问题|冲突|结果展示|悬念|利益|反常识|身份|案例", "content": "前3-5秒实际出现了什么", "why_effective": "为什么有效"}},
+"structure": [{{"seg": "hook|problem|solution|demo|proof|cta", "s": 0, "e": 0, "note": "该段作用"}}],
+"scenes": [{{"s": 0, "e": 0, "scene": "office|home|studio|street|store|screen_recording|other"}}],
+"people": {{"count": 1, "role": "presenter|demo_user|无人出镜", "actions": ["动作描述"]}},
+"screen_text": [{{"t": 0, "text": "画面中的屏幕文字/字幕/大字报", "role": "卖点|数据证明|CTA|氛围"}}],
+"visual_language": {{"shots": ["镜头语言描述"], "pace": "快|中|慢"}},
+"cta": {{"type": "评论区|私信|主页|链接|其他", "content": ""}},
+"selling_points": ["核心卖点1", "核心卖点2"],
+"insights": ["内容策略关键观察"]
 }}"""
 
 Comment = Any  # 避免循环导入，仅用于类型提示
@@ -65,7 +76,10 @@ class GLMClient:
         thinking: bool | None = None,
     ) -> str:
         """thinking=None 不发送该参数；False 关闭思维链（推理模型如 glm-4.5-flash
-        在 JSON 输出任务上必须关闭，否则 token 全耗在 reasoning_content 上）。"""
+        在 JSON 输出任务上必须关闭，否则 token 全耗在 reasoning_content 上）。
+
+        免费模型（4.6v-flash）限流返回 429，指数退避重试。
+        """
         payload: dict = {
             "model": model,
             "messages": messages,
@@ -74,9 +88,18 @@ class GLMClient:
         }
         if thinking is not None:
             payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
-        resp = await self._http.post("/chat/completions", json=payload)
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"]
+
+        last_error = ""
+        for attempt in range(_MAX_RETRIES):
+            resp = await self._http.post("/chat/completions", json=payload)
+            if resp.status_code == 200:
+                return resp.json()["choices"][0]["message"]["content"]
+            if resp.status_code == 429:
+                last_error = "429 限流"
+                await asyncio.sleep(_RETRY_BASE_DELAY * (2 ** attempt))
+                continue
+            resp.raise_for_status()
+        raise RuntimeError(f"GLM 请求重试耗尽（{last_error}）: model={model}")
 
     async def chat_json(
         self, messages: list[dict], model: str, temperature: float = 0.2,
@@ -132,6 +155,6 @@ async def analyze_video_frames(
     content.append({"type": "text", "text": prompt})
     result = await glm.chat_json(
         [{"role": "user", "content": content}], model=model,
-        max_tokens=1024,  # glm-4v-flash 输出上限 1024
+        max_tokens=4096,
     )
     return result if isinstance(result, dict) else {"raw": result}
