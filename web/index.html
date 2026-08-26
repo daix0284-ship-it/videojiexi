@@ -110,6 +110,13 @@ tr:last-child td{border-bottom:none}
 .bar-row .fl{height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:4px}
 .bar-row .ct{color:var(--muted);font-size:11.5px;white-space:nowrap}
 
+/* 口播/字幕表 */
+.subhead{font-size:12.5px;color:var(--muted);margin-bottom:8px;letter-spacing:.5px}
+.ttable{max-height:300px;overflow-y:auto;display:flex;flex-direction:column;gap:5px}
+.trow{display:grid;grid-template-columns:96px 1fr;gap:10px;font-size:12.5px;padding:5px 8px;background:var(--panel2);border-radius:7px;cursor:pointer}
+.trow:hover{background:#222638}
+.trow .tc{color:var(--blue);font-family:Consolas,monospace;font-size:11.5px;white-space:nowrap}
+
 /* 洞察卡 */
 .igrid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}
 .icard{background:var(--panel2);border:1px solid var(--border);border-radius:11px;padding:13px 15px}
@@ -203,6 +210,19 @@ tr:last-child td{border-bottom:none}
         </div>
       </div>
       <div class="card">
+        <h3>口播转录 &amp; 屏幕字幕轨</h3>
+        <div class="grid2" style="gap:12px">
+          <div>
+            <div class="subhead">🎤 完整口播（ASR 转写）</div>
+            <div class="ttable" id="j-transcript"></div>
+          </div>
+          <div>
+            <div class="subhead">📝 屏幕字幕（密集 OCR）</div>
+            <div class="ttable" id="j-subtitles"></div>
+          </div>
+        </div>
+      </div>
+      <div class="card">
         <h3>评论智能洞察</h3>
         <div class="igrid" id="j-insights"></div>
       </div>
@@ -221,6 +241,8 @@ const STEP_ORDER = [
   ['comments','抓取评论'],
   ['download','下载视频'],
   ['frames','抽取帧'],
+  ['asr','口播转写 (ASR)'],
+  ['ocr','字幕 OCR'],
   ['video_analysis','AI 视频结构分析'],
   ['comment_analysis','AI 评论分析'],
   ['report','生成竞品报告'],
@@ -445,6 +467,20 @@ function renderJob(d) {
         return `<li>${main}${ev}</li>`;
       }).join('') : '<li style="color:var(--muted)">暂无</li>'}</ul></div>`;
   }).join('');
+
+  // 口播转录 + 字幕轨（点击行跳转视频时间点）
+  const transcript = d.transcript || va.transcript || [];
+  const subTrack = d.subtitles || va.subtitle_track || [];
+  const renderT = (el, items, emptyMsg) => {
+    el.innerHTML = items.length
+      ? items.map(t => `<div class="trow" data-s="${t.start}"><span class="tc">${mmss(t.start)}–${mmss(t.end)}</span><span>${esc(t.text)}</span></div>`).join('')
+      : `<div class="placeholder">${emptyMsg}</div>`;
+    el.querySelectorAll('.trow').forEach(r => r.onclick = () => {
+      v.currentTime = +r.dataset.s; v.play();
+    });
+  };
+  renderT($('#j-transcript'), transcript, '未识别到语音（或 ASR 未完成）');
+  renderT($('#j-subtitles'), subTrack, '未识别到屏幕字幕');
 
   // 报告
   $('#j-report').innerHTML = d.report_html

@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     # 抽帧（glm-4.6v-flash 无 5 张图限制，16 帧覆盖更细）
     frame_interval: float = 2.0
     max_frames: int = 16
+
+    # ASR（faster-whisper）与密集 OCR（RapidOCR）
+    asr_model: str = "small"
+    ocr_fps: float = 2.0
     # FFmpeg 可执行文件目录（Windows 本地开发用；服务器上 PATH 有则留空）
     ffmpeg_bin: str = ""
 

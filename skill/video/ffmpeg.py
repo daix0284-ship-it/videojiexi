@@ -32,6 +32,10 @@ def _exe(name: str) -> str:
     )
 
 
+# 公开别名（ocr 等同包模块复用）
+exe = _exe
+
+
 async def _run(cmd: list[str]) -> str:
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE

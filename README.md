@@ -54,9 +54,14 @@ uvicorn api.main:app --reload --port 8000
 
 服务启动后浏览器打开 `http://localhost:8000`：
 
-- 侧栏粘贴抖音链接 → **开始拆解**，实时查看 7 步进度（详情→评论→下载→抽帧→视觉分析→评论分析→报告）
-- 分析页：视频播放器 + 结构时间轴（点击色块跳转）、Hook 分析、核心卖点、OCR 文字表、评论主题分布条形图、用户需求/痛点/质疑/购买信号洞察卡、完整竞品拆解报告
+- 侧栏粘贴抖音链接 → **开始拆解**，实时查看 9 步进度（详情→评论→下载→抽帧→ASR 转写→字幕 OCR→视觉分析→评论分析→报告）
+- 分析页：视频播放器 + 结构时间轴（点击色块跳转）、Hook 分析、核心卖点、口播转录 & 屏幕字幕轨（点击行跳转时间点）、OCR 文字表、评论主题分布条形图、用户需求/痛点/质疑/购买信号洞察卡、完整竞品拆解报告
 - 纯静态单页（`web/index.html`），无构建工具链，报告 Markdown 由服务端渲染
+
+**完整字幕抓取**（方案第 23/24 节）：
+- ASR 口播转写：faster-whisper（本地 CPU，small/int8 模型在 `models/whisper-small/`，首次需从 hf-mirror 下载 484MB）
+- 密集字幕 OCR：RapidOCR 逐帧（2fps）识别底部主字幕，连续去重合并为字幕事件，同时捕获非语音屏幕文字（产品名/价格牌）
+- 两者带时间戳注入 GLM 视觉分析 prompt，并并入 `video_analysis.json` 供报告引用
 
 API：`POST /analyze`（返回 task_id）→ 轮询 `GET /tasks/{task_id}` → `GET /jobs/{video_id}/data`、`GET /jobs/{video_id}/video`。
 

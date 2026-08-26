@@ -135,6 +135,8 @@ async def job_data(video_id: str) -> dict:
         "detail": load_json("detail.json"),
         "video_analysis": load_json("video_analysis.json"),
         "comment_analysis": load_json("comment_analysis.json"),
+        "transcript": load_json("transcript.json"),
+        "subtitles": load_json("subtitles.json"),
         "report_html": report_html,
         "has_video": (job_dir / "video.mp4").exists(),
     }

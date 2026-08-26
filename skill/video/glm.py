@@ -30,18 +30,36 @@ VIDEO_ANALYSIS_PROMPT = """你是竞品视频拆解专家。以下是同一个�
 视频标题：{title}
 互动：赞 {likes} / 评 {comments} / 分享 {shares}
 
-严格输出紧凑 JSON（不要其他文字、不要代码块）：
+{extra_context}严格输出紧凑 JSON（不要其他文字、不要代码块）：
 {{
-"hook": {{"type": "问题|冲突|结果展示|悬念|利益|反常识|身份|案例", "content": "前3-5秒实际出现了什么", "why_effective": "为什么有效"}},
+"hook": {{"type": "问题|冲突|结果展示|悬念|利益|反常识|身份|案例", "content": "前3-5秒实际说了/出现了什么", "why_effective": "为什么有效"}},
 "structure": [{{"seg": "hook|problem|solution|demo|proof|cta", "s": 0, "e": 0, "note": "该段作用"}}],
 "scenes": [{{"s": 0, "e": 0, "scene": "office|home|studio|street|store|screen_recording|other"}}],
 "people": {{"count": 1, "role": "presenter|demo_user|无人出镜", "actions": ["动作描述"]}},
-"screen_text": [{{"t": 0, "text": "画面中的屏幕文字/字幕/大字报", "role": "卖点|数据证明|CTA|氛围"}}],
+"screen_text": [{{"t": 0, "text": "画面中重要的屏幕文字/大字报（字幕轨已给出，仅补充遗漏的关键信息）", "role": "卖点|数据证明|CTA|氛围"}}],
+"speech_summary": [{{"s": 0, "e": 0, "point": "口播要点"}}],
 "visual_language": {{"shots": ["镜头语言描述"], "pace": "快|中|慢"}},
 "cta": {{"type": "评论区|私信|主页|链接|其他", "content": ""}},
 "selling_points": ["核心卖点1", "核心卖点2"],
 "insights": ["内容策略关键观察"]
 }}"""
+
+
+def _fmt_timecode_list(items: list[dict], empty_hint: str) -> str:
+    """[{start,end,text}] → "[mm:ss-mm:ss] text" 行文本。"""
+    if not items:
+        return empty_hint
+    lines = []
+    for it in items:
+        s, e = it.get("start", 0), it.get("end", 0)
+        text = it.get("text") or it.get("point") or ""
+        lines.append(f"[{_tc(s)}-{_tc(e)}] {text}")
+    return "\n".join(lines)
+
+
+def _tc(sec: float) -> str:
+    m, s = divmod(int(max(sec, 0)), 60)
+    return f"{m:02d}:{s:02d}"
 
 Comment = Any  # 避免循环导入，仅用于类型提示
 
@@ -141,8 +159,21 @@ async def analyze_video_frames(
     interval: float,
     duration: float,
     detail: dict,
+    transcript: list[dict] | None = None,
+    subtitles: list[dict] | None = None,
 ) -> dict:
-    """多帧 → 视频结构化分析（紧凑 JSON schema，适配视觉模型 1024 token 输出上限）。"""
+    """多帧 + 口播转录 + 字幕轨 → 视频结构化分析。
+
+    transcript/subtitles 由本地 ASR 与密集 OCR 产出（带时间戳），
+    作为完整文本证据注入 prompt（方案第 24 节 Visual+OCR+Speech 同步）。
+    """
+    parts = []
+    if transcript:
+        parts.append("完整口播转录（ASR，带时间戳）：\n" + _fmt_timecode_list(transcript, "（无语音）"))
+    if subtitles:
+        parts.append("屏幕字幕轨（密集OCR，带时间戳）：\n" + _fmt_timecode_list(subtitles, "（无屏幕字幕）"))
+    extra_context = ("\n\n".join(parts) + "\n\n") if parts else ""
+
     prompt = VIDEO_ANALYSIS_PROMPT.format(
         interval=interval,
         duration=duration,
@@ -150,6 +181,7 @@ async def analyze_video_frames(
         likes=detail.get("stats", {}).get("likes", 0),
         comments=detail.get("stats", {}).get("comments", 0),
         shares=detail.get("stats", {}).get("shares", 0),
+        extra_context=extra_context,
     )
     content: list[dict] = [frame_image_content(f) for f in frames]
     content.append({"type": "text", "text": prompt})

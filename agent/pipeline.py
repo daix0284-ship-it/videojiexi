@@ -109,6 +109,34 @@ class AnalysisPipeline:
             )
             self._mark(steps, "frames", f"ok({len(frames)})")
 
+            # 4b. ASR 口播转写（完整字幕主通道；本地失败不阻塞管线）
+            transcript_path = job_dir / "transcript.json"
+            transcript = _load_json(transcript_path)
+            if transcript is None:
+                from skill.video.asr import ASRError, transcribe
+                try:
+                    transcript = await transcribe(video_path)
+                    _save_json(transcript_path, transcript)
+                except ASRError as e:
+                    logger.warning("[%s] ASR 失败，跳过: %s", video_id, e)
+                    transcript = []
+                    _save_json(transcript_path, transcript)
+            self._mark(steps, "asr", f"ok({len(transcript)})")
+
+            # 4c. 密集帧 OCR 字幕轨（非语音屏幕文字；本地失败不阻塞管线）
+            subtitles_path = job_dir / "subtitles.json"
+            subtitles = _load_json(subtitles_path)
+            if subtitles is None:
+                from skill.video.ocr import OCRError, extract_subtitle_track
+                try:
+                    subtitles = await extract_subtitle_track(video_path, job_dir)
+                    _save_json(subtitles_path, subtitles)
+                except OCRError as e:
+                    logger.warning("[%s] 密集OCR失败，跳过: %s", video_id, e)
+                    subtitles = []
+                    _save_json(subtitles_path, subtitles)
+            self._mark(steps, "ocr", f"ok({len(subtitles)})")
+
         # ---- AI 步骤（未配置 Key 则跳过） ----
         if not self.settings.zhipu_api_key:
             for k in ("video_analysis", "comment_analysis", "report"):
@@ -119,14 +147,18 @@ class AnalysisPipeline:
         async with GLMClient(
             self.settings.zhipu_api_key, self.settings.zhipu_base_url
         ) as glm:
-            # 5. 视频结构化分析
+            # 5. 视频结构化分析（帧 + 口播转录 + 字幕轨 → GLM）
             va_path = job_dir / "video_analysis.json"
             video_analysis = _load_json(va_path)
             if video_analysis is None or force_analysis:
                 video_analysis = await analyze_video_frames(
                     glm, self.settings.glm_vision_model,
                     frames, interval, detail.get("duration") or 0.0, detail,
+                    transcript=transcript, subtitles=subtitles,
                 )
+                # 完整文本证据并入分析结果（报告层直接可用）
+                video_analysis["transcript"] = transcript
+                video_analysis["subtitle_track"] = subtitles
                 _save_json(va_path, video_analysis)
             self._mark(steps, "video_analysis", "ok")
 
