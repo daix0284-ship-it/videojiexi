@@ -222,28 +222,16 @@ class AnalysisPipeline:
             logger.warning("[%s] 未配置 LLM API Key，跳过 AI 分析步骤", video_id)
             return {"video_id": video_id, "job_dir": str(job_dir), "steps": steps}
 
-        # 视觉/文本分通道：模型名留空表示该任务不走此通道（回落下一通道）。
-        # 文本优先级：腾讯 hy3（中文强）→ 岚风 → 智谱；
-        # 视觉优先级：岚风 ox-alpha → 智谱（腾讯网关 hy3 无视觉能力）。
+        # 视觉/文本分通道链（多供应商自动降级，通道内重试耗尽切下一家）：
+        # 视觉：岚风 ox-alpha → 智谱 4.6v；文本：腾讯 hy3 → 岚风 → 智谱
+        from skill.video.glm import build_text_client, build_vision_client
         s = self.settings
-        if s.lanfeng_api_key and s.lanfeng_vision_model:
-            vision_model, vision_client = s.lanfeng_vision_model, (
-                s.lanfeng_api_key, s.lanfeng_base_url)
-        else:
-            vision_model, vision_client = s.glm_vision_model, (
-                s.zhipu_api_key, s.zhipu_base_url)
-        if s.tencent_api_key and s.tencent_text_model:
-            text_model, text_client = s.tencent_text_model, (
-                s.tencent_api_key, s.tencent_base_url)
-        elif s.lanfeng_api_key and s.lanfeng_text_model:
-            text_model, text_client = s.lanfeng_text_model, (
-                s.lanfeng_api_key, s.lanfeng_base_url)
-        else:
-            text_model, text_client = s.glm_text_model, (
-                s.zhipu_api_key, s.zhipu_base_url)
+        vglm = build_vision_client(s)
+        tglm = build_text_client(s)
+        vision_model = vglm._channels[0].vision_model
+        text_model = tglm._channels[0].text_model
 
-        from skill.video.glm import GLMClient
-        async with GLMClient(*vision_client) as vglm, GLMClient(*text_client) as tglm:
+        async with vglm, tglm:
             # 5. 视频结构化分析（帧 + 口播转录 + 字幕轨 → 视觉通道 LLM）
             va_path = job_dir / "video_analysis.json"
             video_analysis = _load_json(va_path)

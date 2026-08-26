@@ -30,9 +30,6 @@ logger = logging.getLogger("llm")
 _MAX_RETRIES = 6
 _RETRY_BASE_DELAY = 10.0
 
-# 主通道（岚风）耗尽重试后 fallback 到智谱时的模型映射
-_FALLBACK_MODELS = {"vision": "glm-4.6v-flash", "text": "glm-4.5-flash"}
-
 
 def _has_image(messages: list[dict]) -> bool:
     for m in messages:
@@ -44,18 +41,51 @@ def _has_image(messages: list[dict]) -> bool:
     return False
 
 
-def create_llm_client(settings) -> GLMClient:
-    """按配置构建 LLM 客户端：岚风网关优先（智谱做 fallback），否则智谱直连。"""
+def _build_channels(settings) -> list[_Channel]:
+    """按配置构建通道链（顺序即优先级）。
+
+    视觉：岚风 ox-alpha → 智谱 glm-4.6v-flash（腾讯网关无视觉）
+    文本：腾讯 hy3 → 岚风 → 智谱；模型名留空的通道不参与该任务。
+    """
+    channels: list[_Channel] = []
+    if settings.tencent_api_key:
+        channels.append(_Channel(
+            "tencent", settings.tencent_api_key, settings.tencent_base_url,
+            vision_model="", text_model=settings.tencent_text_model,
+        ))
     if settings.lanfeng_api_key:
-        return GLMClient(
-            api_key=settings.lanfeng_api_key,
-            base_url=settings.lanfeng_base_url,
-            fallback=(settings.zhipu_api_key, settings.zhipu_base_url)
-            if settings.zhipu_api_key else None,
-        )
+        channels.append(_Channel(
+            "lanfeng", settings.lanfeng_api_key, settings.lanfeng_base_url,
+            vision_model=settings.lanfeng_vision_model,
+            text_model=settings.lanfeng_text_model,
+        ))
     if settings.zhipu_api_key:
-        return GLMClient(settings.zhipu_api_key, settings.zhipu_base_url)
-    raise ValueError("未配置任何 LLM API Key（LANFENG_API_KEY 或 ZHIPU_API_KEY）")
+        channels.append(_Channel(
+            "zhipu", settings.zhipu_api_key, settings.zhipu_base_url,
+            vision_model=settings.glm_vision_model,
+            text_model=settings.glm_text_model,
+        ))
+    return channels
+
+
+def create_llm_client(settings) -> GLMClient:
+    return GLMClient(_build_channels(settings))
+
+
+def build_vision_client(settings) -> GLMClient:
+    """视觉分析客户端：只保留有视觉模型的通道。"""
+    channels = [
+        ch for ch in _build_channels(settings) if ch.vision_model
+    ]
+    return GLMClient(channels)
+
+
+def build_text_client(settings) -> GLMClient:
+    """文本分析客户端：只保留有文本模型的通道。"""
+    channels = [
+        ch for ch in _build_channels(settings) if ch.text_model
+    ]
+    return GLMClient(channels)
 
 # ---- 视频结构化分析 Prompt（方案第 68 节，强制 JSON 输出） ----
 VIDEO_ANALYSIS_PROMPT = """你是竞品视频拆解专家。以下是同一个抖音视频按时间顺序等间隔抽取的帧
@@ -98,51 +128,60 @@ def _tc(sec: float) -> str:
 Comment = Any  # 避免循环导入，仅用于类型提示
 
 
+class _Channel:
+    """一个 LLM 供应商通道（key/url/模型映射）。"""
+
+    def __init__(self, name: str, api_key: str, base_url: str,
+                 vision_model: str, text_model: str, timeout: float = 300.0):
+        self.name = name
+        self.vision_model = vision_model
+        self.text_model = text_model
+        self.http = httpx.AsyncClient(
+            base_url=base_url.rstrip("/"), timeout=timeout,
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+
+    async def close(self) -> None:
+        await self.http.aclose()
+
+
 class GLMClient:
     """LLM 客户端：统一 chat/chat_json 接口，OpenAI 兼容协议。
 
-    Provider 策略：配置了 lanfeng_api_key 时岚风网关优先（视觉/文本各自
-    的模型名），否则智谱直连。两者协议兼容，仅 base_url/key/模型名不同。
+    多通道链：主通道 429/5xx/空 content 重试耗尽后自动切换下一通道
+    （模型名按通道自带映射，视觉/文本分别指定）。
     """
 
-    def __init__(
-        self,
-        api_key: str,
-        base_url: str,
-        fallback: tuple[str, str] | None = None,
-        timeout: float = 300.0,
-    ):
-        """fallback: (api_key, base_url) —— 主通道 429/5xx 时降级使用。"""
-        if not api_key:
-            raise ValueError("缺少 API Key（请配置 app.env）")
-        self._http = httpx.AsyncClient(
-            base_url=base_url.rstrip("/"),
-            timeout=timeout,
-            headers={"Authorization": f"Bearer {api_key}"},
-        )
-        self._primary = (api_key, base_url.rstrip("/"))
-        self._fallback = fallback
-        self._use_fallback = False
+    def __init__(self, channels: list[_Channel]):
+        if not channels:
+            raise ValueError("未配置任何 LLM 通道")
+        self._channels = channels
+        self._idx = 0
 
-    def _switch_to_fallback(self) -> None:
-        if not self._fallback or self._use_fallback:
-            return
-        key, url = self._fallback
-        logger.info("主 LLM 通道不可用，切换到智谱直连")
-        self._http = httpx.AsyncClient(
-            base_url=url, timeout=300.0,
-            headers={"Authorization": f"Bearer {key}"},
-        )
-        self._use_fallback = True
+    @property
+    def _ch(self) -> _Channel:
+        return self._channels[self._idx]
 
     async def close(self) -> None:
-        await self._http.aclose()
+        for ch in self._channels:
+            await ch.close()
 
     async def __aenter__(self) -> "GLMClient":
         return self
 
     async def __aexit__(self, *exc: Any) -> None:
         await self.close()
+
+    async def _post(self, payload: dict) -> tuple[int, httpx.Response]:
+        resp = await self._ch.http.post("/chat/completions", json=payload)
+        return resp.status_code, resp
+
+    @staticmethod
+    def _extract(resp: httpx.Response) -> str | None:
+        """200 且 content 非空 → 返回内容；否则 None（含空 content 情况）。"""
+        data = resp.json()
+        content = data["choices"][0]["message"].get("content") or ""
+        return content if content.strip() else None
 
     async def chat(
         self,
@@ -153,56 +192,60 @@ class GLMClient:
         thinking: bool | None = None,
     ) -> str:
         """thinking=None 不发送该参数；False 关闭思维链（推理模型如 glm-4.5-flash
-        / ox-alpha 在 JSON 输出任务上必须关闭，否则 token 全耗在 reasoning_content）。
+        / ox-alpha / hy3 在 JSON 输出任务上必须关闭，否则 token 全耗在 reasoning_content）。
 
-        429 限流指数退避重试；重试耗尽且配置了 fallback 时切换通道再试。
+        每个通道内 429/5xx/空 content 指数退避重试；耗尽后切下一通道再试。
         """
-        payload: dict = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-        if thinking is not None:
-            payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
-
+        is_vision = _has_image(messages)
         last_error = ""
         for attempt in range(_MAX_RETRIES):
-            resp = await self._http.post("/chat/completions", json=payload)
-            if resp.status_code == 200:
-                data = resp.json()
-                content = data["choices"][0]["message"].get("content") or ""
-                finish = data["choices"][0].get("finish_reason")
-                if not content.strip():
-                    # 推理模型思维链耗尽 max_tokens：content 为空
-                    last_error = f"空 content（finish={finish}，思维链耗尽 token）"
-                    await asyncio.sleep(_RETRY_BASE_DELAY)
-                    continue
-                return content
-            if resp.status_code == 429:
-                last_error = "429 限流"
-                await asyncio.sleep(_RETRY_BASE_DELAY * (2 ** attempt))
-                continue
-            if resp.status_code >= 500:
-                last_error = f"服务端 {resp.status_code}"
+            payload: dict = {
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            if thinking is not None:
+                payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
+
+            try:
+                code, resp = await self._post(payload)
+            except httpx.HTTPError as e:
+                last_error = f"{self._ch.name} 网络异常 {type(e).__name__}"
                 await asyncio.sleep(_RETRY_BASE_DELAY)
                 continue
-            resp.raise_for_status()
-        # 主通道重试耗尽 → 尝试切换 fallback 通道
-        if self._fallback and not self._use_fallback:
-            self._switch_to_fallback()
-            fallback_model = _FALLBACK_MODELS.get("vision" if _has_image(messages) else "text")
-            if fallback_model:
-                payload["model"] = fallback_model
-                for attempt in range(_MAX_RETRIES):
-                    resp = await self._http.post("/chat/completions", json=payload)
-                    if resp.status_code == 200:
-                        return resp.json()["choices"][0]["message"]["content"]
-                    if resp.status_code == 429:
-                        await asyncio.sleep(_RETRY_BASE_DELAY * (2 ** attempt))
-                        continue
-                    resp.raise_for_status()
-        raise RuntimeError(f"LLM 请求重试耗尽（{last_error}）: model={model}")
+
+            if code == 200:
+                content = self._extract(resp)
+                if content is not None:
+                    return content
+                finish = resp.json()["choices"][0].get("finish_reason")
+                last_error = f"空 content（finish={finish}，思维链耗尽 token）"
+                await asyncio.sleep(_RETRY_BASE_DELAY)
+                continue
+            if code == 429:
+                last_error = f"{self._ch.name} 429 限流"
+                await asyncio.sleep(_RETRY_BASE_DELAY * (2 ** attempt))
+                continue
+            if code >= 500:
+                last_error = f"{self._ch.name} 服务端 {code}"
+                await asyncio.sleep(_RETRY_BASE_DELAY)
+                continue
+            # 4xx 客户端错误（如模型名不对）也切下一通道
+            last_error = f"{self._ch.name} {code}"
+            break
+
+        # 本通道耗尽 → 下一通道（模型名按新通道的任务类型映射）
+        if self._idx + 1 < len(self._channels):
+            self._idx += 1
+            new_model = self._ch.vision_model if is_vision else self._ch.text_model
+            logger.warning("通道 %s 失败（%s），切换到 %s",
+                           self._channels[self._idx - 1].name, last_error, self._ch.name)
+            return await self.chat(
+                messages, new_model, temperature=temperature,
+                max_tokens=max_tokens, thinking=thinking,
+            )
+        raise RuntimeError(f"全部 LLM 通道重试耗尽（最后错误: {last_error}）: model={model}")
 
     async def chat_json(
         self, messages: list[dict], model: str, temperature: float = 0.2,
