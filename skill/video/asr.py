@@ -37,15 +37,24 @@ def _model():
     return WhisperModel(model_ref, device="cpu", compute_type="int8")
 
 
-async def transcribe(video_path: Path) -> list[dict]:
-    """视频 → [{"start": 0.0, "end": 3.2, "text": "..."}]（秒）。无语音返回 []。"""
+async def transcribe(
+    video_path: Path,
+    initial_prompt: str | None = None,
+    hotwords: str | None = None,
+) -> list[dict]:
+    """视频 → [{"start": 0.0, "end": 3.2, "text": "..."}]（秒）。无语音返回 []。
+
+    initial_prompt / hotwords：领域词表（视频标题、画面字幕、评论高频词），
+    用于纠正口音/同音字错误（如"洗面奶"→"鞋面"）。
+    """
 
     def _run() -> list[dict]:
-        segments, info = _model().transcribe(
-            str(video_path),
-            vad_filter=True,      # 跳过静音段
-            beam_size=5,
-        )
+        kwargs: dict = dict(vad_filter=True, beam_size=5)
+        if initial_prompt:
+            kwargs["initial_prompt"] = initial_prompt
+        if hotwords:
+            kwargs["hotwords"] = hotwords
+        segments, info = _model().transcribe(str(video_path), **kwargs)
         return [
             {"start": round(seg.start, 1), "end": round(seg.end, 1), "text": seg.text.strip()}
             for seg in segments

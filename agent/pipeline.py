@@ -109,21 +109,8 @@ class AnalysisPipeline:
             )
             self._mark(steps, "frames", f"ok({len(frames)})")
 
-            # 4b. ASR 口播转写（完整字幕主通道；本地失败不阻塞管线）
-            transcript_path = job_dir / "transcript.json"
-            transcript = _load_json(transcript_path)
-            if transcript is None:
-                from skill.video.asr import ASRError, transcribe
-                try:
-                    transcript = await transcribe(video_path)
-                    _save_json(transcript_path, transcript)
-                except ASRError as e:
-                    logger.warning("[%s] ASR 失败，跳过: %s", video_id, e)
-                    transcript = []
-                    _save_json(transcript_path, transcript)
-            self._mark(steps, "asr", f"ok({len(transcript)})")
-
-            # 4c. 密集帧 OCR 字幕轨（非语音屏幕文字；本地失败不阻塞管线）
+            # 4b. 密集帧 OCR 字幕轨（先跑：产出领域词表给 ASR 纠口音；
+            #     非语音屏幕文字；本地失败不阻塞管线）
             subtitles_path = job_dir / "subtitles.json"
             subtitles = _load_json(subtitles_path)
             if subtitles is None:
@@ -136,6 +123,63 @@ class AnalysisPipeline:
                     subtitles = []
                     _save_json(subtitles_path, subtitles)
             self._mark(steps, "ocr", f"ok({len(subtitles)})")
+
+            # 4c. ASR 口播转写（完整字幕主通道；领域词表纠口音；失败不阻塞）
+            transcript_path = job_dir / "transcript.json"
+            transcript = _load_json(transcript_path)
+            if transcript is None:
+                from skill.video.asr import ASRError, transcribe
+
+                def _asr_context() -> tuple[str, str]:
+                    """标题+画面字幕+评论 → (initial_prompt, hotwords)。
+
+                    词表来源全部做 n-gram 切词后合并计数：
+                    - 评论高频词（评论里全是产品相关词，如"洗面奶"出现几十次）
+                    - 画面字幕轨 n-gram（OCR 结果往往是正确写法）
+                    过滤规则：中文占比 ≥0.6、长度 2-6（杀掉 MIJATAS 类 OCR 垃圾
+                    与超长短语），用于纠正口音同音错误（洗面奶→鞋面）。
+                    """
+                    import re
+                    from collections import Counter
+
+                    grams: Counter = Counter()
+
+                    def _add(text: str) -> None:
+                        clean = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]+", "", text)
+                        for n in (2, 3, 4):
+                            grams.update(clean[i : i + n] for i in range(len(clean) - n + 1))
+
+                    for c in comments[:100]:
+                        _add(c.get("text", ""))
+                    for s in subtitles:
+                        _add(s.get("text", ""))
+
+                    def _cn_ratio(w: str) -> float:
+                        cn = len(re.findall(r"[\u4e00-\u9fa5]", w))
+                        return cn / max(len(w), 1)
+
+                    words = [
+                        w for w, _ in grams.most_common(80)
+                        if 2 <= len(w) <= 6 and _cn_ratio(w) >= 0.6
+                    ][:20]
+                    prompt = (
+                        "这是抖音视频的口播内容，涉及主题："
+                        + (detail.get("title") or "无")
+                        + "，关键词：" + "、".join(words) + "。"
+                    )
+                    return prompt, ""  # hotwords 实测会降低分段粒度，弃用
+
+                try:
+                    prompt, hotwords = _asr_context()
+                    transcript = await transcribe(
+                        video_path, initial_prompt=prompt, hotwords=hotwords or None
+                    )
+                    _save_json(transcript_path, transcript)
+                except ASRError as e:
+                    logger.warning("[%s] ASR 失败，跳过: %s", video_id, e)
+                    transcript = []
+                    _save_json(transcript_path, transcript)
+            self._mark(steps, "asr", f"ok({len(transcript)})")
 
         # ---- AI 步骤（未配置 Key 则跳过） ----
         if not self.settings.zhipu_api_key:
