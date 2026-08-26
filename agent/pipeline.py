@@ -40,8 +40,18 @@ def _load_json(path: Path):
 
 
 class AnalysisPipeline:
-    def __init__(self, settings: Settings | None = None):
+    def __init__(self, settings: Settings | None = None, on_step=None):
+        """on_step(name, status)：每步完成后的进度回调（API 层用于任务轮询）。"""
         self.settings = settings or get_settings()
+        self._on_step = on_step
+
+    def _mark(self, steps: dict, name: str, status: str) -> None:
+        steps[name] = status
+        if self._on_step:
+            try:
+                self._on_step(name, status)
+            except Exception:
+                pass  # 进度回调失败不影响管线
 
     async def run(self, url: str, force_analysis: bool = False) -> dict:
         steps: dict[str, str] = {}
@@ -56,7 +66,7 @@ class AnalysisPipeline:
             # 用最新数据覆盖指标字段
             detail.update(d.to_dict())
             _save_json(detail_path, detail)
-            steps["detail"] = "ok"
+            self._mark(steps, "detail", "ok")
             logger.info("[%s] 详情: %s", video_id, detail.get("title", "")[:40])
 
             # 2. 评论（含回复线程，方案第 16 节）
@@ -69,7 +79,7 @@ class AnalysisPipeline:
                 )
                 comments = [c.to_dict() for c in threads]
                 _save_json(comments_path, comments)
-            steps["comments"] = f"ok({len(comments)})"
+            self._mark(steps, "comments", f"ok({len(comments)})")
 
             # 3. 下载视频 + ffprobe 补全时长
             video_path = job_dir / "video.mp4"
@@ -79,7 +89,7 @@ class AnalysisPipeline:
             if detail.get("duration") is None and video_path.exists():
                 detail["duration"] = await ffmpeg.get_duration(video_path)
                 _save_json(detail_path, detail)
-            steps["download"] = "ok"
+            self._mark(steps, "download", "ok")
 
             # 4. 抽帧（自适应间隔：让 max_frames 帧均匀铺满全片，
             #    避免短视频配置下只覆盖开头几秒）
@@ -97,12 +107,12 @@ class AnalysisPipeline:
                 interval=interval,
                 max_frames=self.settings.max_frames,
             )
-            steps["frames"] = f"ok({len(frames)})"
+            self._mark(steps, "frames", f"ok({len(frames)})")
 
         # ---- AI 步骤（未配置 Key 则跳过） ----
         if not self.settings.zhipu_api_key:
             for k in ("video_analysis", "comment_analysis", "report"):
-                steps[k] = "skipped(无 ZHIPU_API_KEY)"
+                self._mark(steps, k, "skipped(无 ZHIPU_API_KEY)")
             logger.warning("[%s] 未配置 ZHIPU_API_KEY，跳过 AI 分析步骤", video_id)
             return {"video_id": video_id, "job_dir": str(job_dir), "steps": steps}
 
@@ -118,7 +128,7 @@ class AnalysisPipeline:
                     frames, interval, detail.get("duration") or 0.0, detail,
                 )
                 _save_json(va_path, video_analysis)
-            steps["video_analysis"] = "ok"
+            self._mark(steps, "video_analysis", "ok")
 
             # 6. 评论分类 + 洞察
             ca_path = job_dir / "comment_analysis.json"
@@ -139,7 +149,7 @@ class AnalysisPipeline:
                     ),
                 }
                 _save_json(ca_path, comment_analysis)
-            steps["comment_analysis"] = "ok"
+            self._mark(steps, "comment_analysis", "ok")
 
             # 7. 融合生成报告（方案第 33 节：视频×评论 → 商业洞察）
             report_path = job_dir / "report.md"
@@ -150,7 +160,7 @@ class AnalysisPipeline:
                     detail, video_analysis, comment_analysis,
                 )
                 report_path.write_text(report, encoding="utf-8")
-            steps["report"] = "ok"
+            self._mark(steps, "report", "ok")
 
         return {"video_id": video_id, "job_dir": str(job_dir), "steps": steps}
 

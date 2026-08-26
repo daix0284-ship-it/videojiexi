@@ -50,6 +50,16 @@ pytest
 uvicorn api.main:app --reload --port 8000
 ```
 
+## Web 前端
+
+服务启动后浏览器打开 `http://localhost:8000`：
+
+- 侧栏粘贴抖音链接 → **开始拆解**，实时查看 7 步进度（详情→评论→下载→抽帧→视觉分析→评论分析→报告）
+- 分析页：视频播放器 + 结构时间轴（点击色块跳转）、Hook 分析、核心卖点、OCR 文字表、评论主题分布条形图、用户需求/痛点/质疑/购买信号洞察卡、完整竞品拆解报告
+- 纯静态单页（`web/index.html`），无构建工具链，报告 Markdown 由服务端渲染
+
+API：`POST /analyze`（返回 task_id）→ 轮询 `GET /tasks/{task_id}` → `GET /jobs/{video_id}/data`、`GET /jobs/{video_id}/video`。
+
 ## 分支与部署约定
 
 - `dev`：日常开发（本地）
