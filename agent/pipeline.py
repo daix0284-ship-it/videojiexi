@@ -19,7 +19,8 @@ from skill.douyin.client import DouyinAPIClient
 from skill.douyin.comments import get_comment_threads
 from skill.douyin.video import VideoDetail, download_video, get_video_detail
 from skill.video import ffmpeg
-from skill.video.glm import GLMClient, analyze_video_frames
+from skill.video import ffmpeg
+from skill.video.glm import analyze_video_frames
 
 logger = logging.getLogger("pipeline")
 
@@ -181,22 +182,38 @@ class AnalysisPipeline:
                     _save_json(transcript_path, transcript)
             self._mark(steps, "asr", f"ok({len(transcript)})")
 
-        # ---- AI 步骤（未配置 Key 则跳过） ----
-        if not self.settings.zhipu_api_key:
+        # ---- AI 步骤（未配置任何 Key 则跳过） ----
+        if not (self.settings.lanfeng_api_key or self.settings.zhipu_api_key):
             for k in ("video_analysis", "comment_analysis", "report"):
-                self._mark(steps, k, "skipped(无 ZHIPU_API_KEY)")
-            logger.warning("[%s] 未配置 ZHIPU_API_KEY，跳过 AI 分析步骤", video_id)
+                self._mark(steps, k, "skipped(无 LLM API Key)")
+            logger.warning("[%s] 未配置 LLM API Key，跳过 AI 分析步骤", video_id)
             return {"video_id": video_id, "job_dir": str(job_dir), "steps": steps}
 
-        async with GLMClient(
-            self.settings.zhipu_api_key, self.settings.zhipu_base_url
-        ) as glm:
-            # 5. 视频结构化分析（帧 + 口播转录 + 字幕轨 → GLM）
+        # 视觉/文本分通道：模型名留空表示该任务不走岚风（回落智谱）。
+        # 实测：ox-alpha 视觉推理强适合结构分析；批量评论分类 JSON 任务
+        # 因思维链残留易耗尽 max_tokens，交给 glm-4.5-flash 更稳。
+        s = self.settings
+        if s.lanfeng_api_key and s.lanfeng_vision_model:
+            vision_model, vision_client = s.lanfeng_vision_model, (
+                s.lanfeng_api_key, s.lanfeng_base_url)
+        else:
+            vision_model, vision_client = s.glm_vision_model, (
+                s.zhipu_api_key, s.zhipu_base_url)
+        if s.lanfeng_api_key and s.lanfeng_text_model:
+            text_model, text_client = s.lanfeng_text_model, (
+                s.lanfeng_api_key, s.lanfeng_base_url)
+        else:
+            text_model, text_client = s.glm_text_model, (
+                s.zhipu_api_key, s.zhipu_base_url)
+
+        from skill.video.glm import GLMClient
+        async with GLMClient(*vision_client) as vglm, GLMClient(*text_client) as tglm:
+            # 5. 视频结构化分析（帧 + 口播转录 + 字幕轨 → 视觉通道 LLM）
             va_path = job_dir / "video_analysis.json"
             video_analysis = _load_json(va_path)
             if video_analysis is None or force_analysis:
                 video_analysis = await analyze_video_frames(
-                    glm, self.settings.glm_vision_model,
+                    vglm, vision_model,
                     frames, interval, detail.get("duration") or 0.0, detail,
                     transcript=transcript, subtitles=subtitles,
                 )
@@ -214,13 +231,13 @@ class AnalysisPipeline:
                     aggregate, classify_comments, extract_insights,
                 )
                 classified = await classify_comments(
-                    glm, self.settings.glm_text_model,
+                    tglm, text_model,
                     comments, detail.get("title", ""),
                 )
                 comment_analysis = {
                     "aggregate": aggregate(classified),
                     "insights": await extract_insights(
-                        glm, self.settings.glm_text_model,
+                        tglm, text_model,
                         detail.get("title", ""), classified,
                     ),
                 }
@@ -232,7 +249,7 @@ class AnalysisPipeline:
             if not report_path.exists() or force_analysis:
                 from skill.report.generator import generate_report
                 report = await generate_report(
-                    glm, self.settings.glm_text_model,
+                    tglm, text_model,
                     detail, video_analysis, comment_analysis,
                 )
                 report_path.write_text(report, encoding="utf-8")

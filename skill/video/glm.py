@@ -1,10 +1,14 @@
 """Video Understanding Skill - GLM 客户端（视觉 + 文本）。
 
-智谱开放平台 Chat Completions 协议；视觉模型（glm-4.6v-flash，免费但限流）
-通过 image_url(base64 data URI) 传帧，同一请求里带上抽帧间隔让模型估算时间戳，
-保证方案第 72 节的 Evidence 机制可回溯到 [mm:ss]。
+统一 OpenAI 兼容协议封装，支持多 provider：
+- 岚风网关（lanfengai.cn，主通道，ox-alpha 等聚合模型）
+- 智谱直连（open.bigmodel.cn，fallback）
+
+视觉分析通过 image_url(base64 data URI) 传帧，同一请求里带上抽帧间隔让
+模型估算时间戳，保证方案第 72 节的 Evidence 机制可回溯到 [mm:ss]。
 
 实测限制（2026-08）：
+- 岚风 ox-alpha：推理模型（JSON 任务需 thinking=disabled），16 图 OK
 - glm-4.6v-flash：免费模型，429 限流频繁（重试可过），max_tokens 可到 32K
 - glm-4.5-flash：推理模型，JSON 任务必须 thinking=disabled
 """
@@ -13,15 +17,45 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+logger = logging.getLogger("llm")
+
 # 429 限流重试：最多 6 次，指数退避（免费模型限流频繁）
 _MAX_RETRIES = 6
 _RETRY_BASE_DELAY = 10.0
+
+# 主通道（岚风）耗尽重试后 fallback 到智谱时的模型映射
+_FALLBACK_MODELS = {"vision": "glm-4.6v-flash", "text": "glm-4.5-flash"}
+
+
+def _has_image(messages: list[dict]) -> bool:
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list) and any(
+            isinstance(b, dict) and b.get("type") == "image_url" for b in c
+        ):
+            return True
+    return False
+
+
+def create_llm_client(settings) -> GLMClient:
+    """按配置构建 LLM 客户端：岚风网关优先（智谱做 fallback），否则智谱直连。"""
+    if settings.lanfeng_api_key:
+        return GLMClient(
+            api_key=settings.lanfeng_api_key,
+            base_url=settings.lanfeng_base_url,
+            fallback=(settings.zhipu_api_key, settings.zhipu_base_url)
+            if settings.zhipu_api_key else None,
+        )
+    if settings.zhipu_api_key:
+        return GLMClient(settings.zhipu_api_key, settings.zhipu_base_url)
+    raise ValueError("未配置任何 LLM API Key（LANFENG_API_KEY 或 ZHIPU_API_KEY）")
 
 # ---- 视频结构化分析 Prompt（方案第 68 节，强制 JSON 输出） ----
 VIDEO_ANALYSIS_PROMPT = """你是竞品视频拆解专家。以下是同一个抖音视频按时间顺序等间隔抽取的帧
@@ -65,16 +99,41 @@ Comment = Any  # 避免循环导入，仅用于类型提示
 
 
 class GLMClient:
-    """智谱 GLM API 客户端。"""
+    """LLM 客户端：统一 chat/chat_json 接口，OpenAI 兼容协议。
 
-    def __init__(self, api_key: str, base_url: str, timeout: float = 300.0):
+    Provider 策略：配置了 lanfeng_api_key 时岚风网关优先（视觉/文本各自
+    的模型名），否则智谱直连。两者协议兼容，仅 base_url/key/模型名不同。
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str,
+        fallback: tuple[str, str] | None = None,
+        timeout: float = 300.0,
+    ):
+        """fallback: (api_key, base_url) —— 主通道 429/5xx 时降级使用。"""
         if not api_key:
-            raise ValueError("缺少 ZHIPU_API_KEY（请配置 .env）")
+            raise ValueError("缺少 API Key（请配置 app.env）")
         self._http = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             timeout=timeout,
             headers={"Authorization": f"Bearer {api_key}"},
         )
+        self._primary = (api_key, base_url.rstrip("/"))
+        self._fallback = fallback
+        self._use_fallback = False
+
+    def _switch_to_fallback(self) -> None:
+        if not self._fallback or self._use_fallback:
+            return
+        key, url = self._fallback
+        logger.info("主 LLM 通道不可用，切换到智谱直连")
+        self._http = httpx.AsyncClient(
+            base_url=url, timeout=300.0,
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        self._use_fallback = True
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -94,9 +153,9 @@ class GLMClient:
         thinking: bool | None = None,
     ) -> str:
         """thinking=None 不发送该参数；False 关闭思维链（推理模型如 glm-4.5-flash
-        在 JSON 输出任务上必须关闭，否则 token 全耗在 reasoning_content 上）。
+        / ox-alpha 在 JSON 输出任务上必须关闭，否则 token 全耗在 reasoning_content）。
 
-        免费模型（4.6v-flash）限流返回 429，指数退避重试。
+        429 限流指数退避重试；重试耗尽且配置了 fallback 时切换通道再试。
         """
         payload: dict = {
             "model": model,
@@ -111,13 +170,39 @@ class GLMClient:
         for attempt in range(_MAX_RETRIES):
             resp = await self._http.post("/chat/completions", json=payload)
             if resp.status_code == 200:
-                return resp.json()["choices"][0]["message"]["content"]
+                data = resp.json()
+                content = data["choices"][0]["message"].get("content") or ""
+                finish = data["choices"][0].get("finish_reason")
+                if not content.strip():
+                    # 推理模型思维链耗尽 max_tokens：content 为空
+                    last_error = f"空 content（finish={finish}，思维链耗尽 token）"
+                    await asyncio.sleep(_RETRY_BASE_DELAY)
+                    continue
+                return content
             if resp.status_code == 429:
                 last_error = "429 限流"
                 await asyncio.sleep(_RETRY_BASE_DELAY * (2 ** attempt))
                 continue
+            if resp.status_code >= 500:
+                last_error = f"服务端 {resp.status_code}"
+                await asyncio.sleep(_RETRY_BASE_DELAY)
+                continue
             resp.raise_for_status()
-        raise RuntimeError(f"GLM 请求重试耗尽（{last_error}）: model={model}")
+        # 主通道重试耗尽 → 尝试切换 fallback 通道
+        if self._fallback and not self._use_fallback:
+            self._switch_to_fallback()
+            fallback_model = _FALLBACK_MODELS.get("vision" if _has_image(messages) else "text")
+            if fallback_model:
+                payload["model"] = fallback_model
+                for attempt in range(_MAX_RETRIES):
+                    resp = await self._http.post("/chat/completions", json=payload)
+                    if resp.status_code == 200:
+                        return resp.json()["choices"][0]["message"]["content"]
+                    if resp.status_code == 429:
+                        await asyncio.sleep(_RETRY_BASE_DELAY * (2 ** attempt))
+                        continue
+                    resp.raise_for_status()
+        raise RuntimeError(f"LLM 请求重试耗尽（{last_error}）: model={model}")
 
     async def chat_json(
         self, messages: list[dict], model: str, temperature: float = 0.2,

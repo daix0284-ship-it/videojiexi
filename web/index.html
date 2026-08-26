@@ -168,7 +168,7 @@ tr:last-child td{border-bottom:none}
 
     <div id="progress" hidden>
       <div class="card">
-        <h3><span>分析进行中</span><span id="pg-time" style="margin-left:auto;color:var(--muted);font-size:12px"></span></h3>
+        <h3><span id="pg-title">分析进行中</span><span id="pg-time" style="margin-left:auto;color:var(--muted);font-size:12px"></span></h3>
         <div class="steps" id="pg-steps"></div>
         <div class="err" id="pg-err" hidden></div>
       </div>
@@ -317,6 +317,7 @@ function showProgress(taskId) {
     if (pollTask !== taskId) return;
     try {
       const t = await api('/tasks/' + taskId);
+      $('#pg-title').textContent = t.status === 'queued' ? '排队中（有任务正在分析）' : '分析进行中';
       renderSteps(t.steps || {});
       $('#pg-time').textContent = Math.round((Date.now() - t0) / 1000) + 's';
       if (t.status === 'completed') {

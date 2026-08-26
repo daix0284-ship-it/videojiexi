@@ -29,6 +29,9 @@ app.mount("/static", StaticFiles(directory=WEB_DIR / "static"), name="static")
 
 # 内存任务注册表（服务重启即失；任务产物在 data/jobs/ 持久化，可从 /jobs 恢复）
 _tasks: dict[str, dict] = {}
+# 串行执行信号量：2核服务器上并发跑多个管线会 CPU 打满/内存翻倍，
+# 排队执行（提交立即返回，前端轮询看到的是排队中）
+_pipeline_sem = asyncio.Semaphore(1)
 
 
 class AnalyzeRequest(BaseModel):
@@ -44,7 +47,9 @@ async def _run_task(task_id: str, req: AnalyzeRequest) -> None:
 
     pipeline = AnalysisPipeline(get_settings(), on_step=on_step)
     try:
-        result = await pipeline.run(req.url, force_analysis=req.force_analysis)
+        async with _pipeline_sem:
+            rec.update(status="running")
+            result = await pipeline.run(req.url, force_analysis=req.force_analysis)
         rec.update(status="completed", video_id=result["video_id"], steps=result["steps"])
     except Exception as e:
         rec.update(status="failed", error=f"{type(e).__name__}: {e}")
@@ -53,15 +58,15 @@ async def _run_task(task_id: str, req: AnalyzeRequest) -> None:
 @app.post("/analyze")
 async def analyze(req: AnalyzeRequest) -> dict:
     """提交抖音视频链接，立即返回 task_id；用 GET /tasks/{task_id} 轮询进度。"""
-    # 同一 URL 已在跑则直接复用，避免并发写同一任务目录
+    # 同一 URL 已在排队或运行则直接复用，避免并发写同一任务目录
     for rec in _tasks.values():
-        if rec["status"] == "running" and rec["url"] == req.url:
+        if rec["url"] == req.url and rec["status"] in ("queued", "running"):
             return {"task_id": rec["task_id"]}
     task_id = uuid.uuid4().hex[:12]
     _tasks[task_id] = {
         "task_id": task_id,
         "url": req.url,
-        "status": "running",
+        "status": "queued",
         "video_id": None,
         "steps": {},
         "error": None,

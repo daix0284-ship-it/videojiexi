@@ -28,7 +28,14 @@ class Settings(BaseSettings):
     zhipu_api_key: str = ""
     zhipu_base_url: str = "https://open.bigmodel.cn/api/paas/v4"
     glm_vision_model: str = "glm-4.6v-flash"
-    glm_text_model: str = "glm-4.6-flash"
+    glm_text_model: str = "glm-4.5-flash"
+
+    # 岚风网关（OpenAI 兼容聚合，可选；填 key 即启用，
+    # 视觉/文本模型将优先走此通道）
+    lanfeng_api_key: str = ""
+    lanfeng_base_url: str = "https://lanfengai.cn/v1"
+    lanfeng_vision_model: str = "ox-alpha"
+    lanfeng_text_model: str = "ox-alpha"
 
     # 抽帧（glm-4.6v-flash 无 5 张图限制，16 帧覆盖更细）
     frame_interval: float = 2.0
