@@ -41,10 +41,24 @@ def _load_json(path: Path):
 
 
 class AnalysisPipeline:
-    def __init__(self, settings: Settings | None = None, on_step=None):
-        """on_step(name, status)：每步完成后的进度回调（API 层用于任务轮询）。"""
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        on_step=None,
+        enable_asr: bool = True,
+        enable_ocr: bool = True,
+    ):
+        """on_step(name, status)：每步完成后的进度回调（API 层用于任务轮询）。
+
+        enable_asr/enable_ocr：感知模块开关（前端按需勾选）。
+        关闭 ASR：跳过转写，视觉分析只有帧图（口播证据缺失）。
+        关闭 OCR：跳过密集字幕轨（词表退化为标题+评论）。
+        两者都不影响评论分析与报告生成——粗筛场景仍可出报告。
+        """
         self.settings = settings or get_settings()
         self._on_step = on_step
+        self.enable_asr = enable_asr
+        self.enable_ocr = enable_ocr
 
     def _mark(self, steps: dict, name: str, status: str) -> None:
         steps[name] = status
@@ -115,7 +129,10 @@ class AnalysisPipeline:
             ocr_dets_path = job_dir / "ocr_detections.json"
             ocr_dets = _load_json(ocr_dets_path)
             candidates: list[dict] = []
-            if ocr_dets is None:
+            if not self.enable_ocr:
+                self._mark(steps, "ocr", "off(用户关闭)")
+                candidates = []
+            elif ocr_dets is None:
                 from skill.video.ocr import OCRError, extract_subtitle_track
                 try:
                     candidates, ocr_dets = await extract_subtitle_track(video_path, job_dir)
@@ -133,7 +150,10 @@ class AnalysisPipeline:
             # 4c. ASR 口播转写（词表=候选字幕+评论；失败不阻塞）
             transcript_path = job_dir / "transcript.json"
             transcript = _load_json(transcript_path)
-            if transcript is None:
+            if not self.enable_asr:
+                self._mark(steps, "asr", "off(用户关闭)")
+                transcript = []
+            elif transcript is None:
                 from skill.video.asr import ASRError, transcribe
 
                 def _asr_context() -> tuple[str, str]:
@@ -183,7 +203,9 @@ class AnalysisPipeline:
             # 4d. ASR 对齐 → 最终字幕轨（纯英文环境装饰在此丢弃）
             subtitles_path = job_dir / "subtitles.json"
             subtitles = _load_json(subtitles_path)
-            if subtitles is None:
+            if not self.enable_ocr:
+                subtitles = []
+            elif subtitles is None:
                 from skill.video.ocr import refine_with_transcript
                 subtitles = refine_with_transcript(candidates, transcript)
                 _save_json(subtitles_path, subtitles)

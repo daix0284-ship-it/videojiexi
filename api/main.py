@@ -37,6 +37,9 @@ _pipeline_sem = asyncio.Semaphore(1)
 class AnalyzeRequest(BaseModel):
     url: str
     force_analysis: bool = False
+    # 感知模块开关（前端勾选框；关闭则跳过对应本地 CPU 步骤）
+    enable_asr: bool = True
+    enable_ocr: bool = True
 
 
 async def _run_task(task_id: str, req: AnalyzeRequest) -> None:
@@ -45,7 +48,10 @@ async def _run_task(task_id: str, req: AnalyzeRequest) -> None:
     def on_step(name: str, status: str) -> None:
         rec["steps"][name] = status
 
-    pipeline = AnalysisPipeline(get_settings(), on_step=on_step)
+    pipeline = AnalysisPipeline(
+        get_settings(), on_step=on_step,
+        enable_asr=req.enable_asr, enable_ocr=req.enable_ocr,
+    )
     try:
         async with _pipeline_sem:
             rec.update(status="running")
