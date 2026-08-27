@@ -88,8 +88,12 @@ def build_text_client(settings) -> GLMClient:
     return GLMClient(channels)
 
 # ---- 视频结构化分析 Prompt（方案第 68 节，强制 JSON 输出） ----
-VIDEO_ANALYSIS_PROMPT = """你是竞品视频拆解专家。以下是同一个抖音视频按时间顺序等间隔抽取的帧
-（第 N 张帧对应时间约 = N × {interval:.1f} 秒，视频总时长 {duration:.1f} 秒）。
+VIDEO_ANALYSIS_PROMPT = """你是竞品视频拆解专家。以下是同一个抖音视频按时间顺序等间隔抽取的帧。
+
+【时间换算（必须严格遵守）】共 {n_frames} 帧，帧间隔 {interval:.1f} 秒，
+第 N 张帧的实际时间 = N × {interval:.1f} 秒，视频总时长 {duration:.1f} 秒。
+输出所有时间戳（structure/scenes/cta 的 s、e 字段）必须按此换算成真实秒数，
+并均匀覆盖整个视频时长（0 ~ {duration:.0f} 秒），禁止全部挤在开头。
 
 视频标题：{title}
 互动：赞 {likes} / 评 {comments} / 分享 {shares}
@@ -344,9 +348,12 @@ async def analyze_video_frames(
         parts.append("完整口播转录（ASR，带时间戳）：\n" + _fmt_timecode_list(transcript, "（无语音）"))
     if subtitles:
         parts.append("屏幕字幕轨（密集OCR，带时间戳）：\n" + _fmt_timecode_list(subtitles, "（无屏幕字幕）"))
+    if not transcript and not subtitles:
+        parts.append("（注意：本视频无口播转录与字幕轨，请纯靠帧画面推断，时间戳按换算规则填写）")
     extra_context = ("\n\n".join(parts) + "\n\n") if parts else ""
 
     prompt = VIDEO_ANALYSIS_PROMPT.format(
+        n_frames=len(frames),
         interval=interval,
         duration=duration,
         title=detail.get("title", ""),
