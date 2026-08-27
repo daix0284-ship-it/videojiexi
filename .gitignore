@@ -19,8 +19,10 @@ models/
 # 第三方参考源码（仅本地开发参考，不属于本项目）
 .reference/
 
-# 本地部署配置（含 Cookie 等敏感信息）
-deploy/
+# deploy/ 中的敏感文件（其余脚本要入库）
+deploy/douyin_cookie.txt
+deploy/*.env
+deploy/hy3_key.txt
 
 # Codely 工作目录
 .codely/
